@@ -29,6 +29,7 @@ from xfuser.model_executor.models.runner_models.base_model import (
 from xfuser.core.distributed.runtime_state import get_runtime_state
 from xfuser.core.attention.spec import AttentionBackendType
 from xfuser.core.utils.video_utils import video_frames_to_numpy
+from xfuser.core.spectral_progressive_diffusion import ScheduledPlanner
 from xfuser.core.spectral_progressive_diffusion.hooks import channel_condition_hooks, check_full_size_noise
 from xfuser.core.utils.runner_utils import (
     log,
@@ -109,6 +110,26 @@ class xFuserWanModel(xFuserModel):
         if _build_attention_kwargs(self.config)["vsa_drop_rates"]:
             return None
         return super()._compile_warmup_steps(input_args)
+
+    def _post_load_and_state_initialization(self, input_args: dict) -> None:
+        super()._post_load_and_state_initialization(input_args)
+        if getattr(self.config, "pre_attention_monokernel", False):
+            from xfuser.model_executor.models.transformers.transformer_wan import require_monokernel_qkv
+
+            for name in self.settings.transformer_attr_names:
+                require_monokernel_qkv(getattr(self.pipe, name), name)
+        if getattr(self.config, "post_attention_monokernel", False):
+            for name in self.settings.transformer_attr_names:
+                transformer = getattr(self.pipe, name)
+                transformer.use_post_attention_monokernel(text_kv_cache=self.config.text_kv_cache)
+                transformer.keep_fp32_norm_weights()
+
+    def _prefer_blockwise_compile(self) -> bool:
+        # The post-attention stack compiles block by block: torch 2.14's Inductor makes the whole
+        # transformer about 0.8 s per video slower with aiter_fp8 attention. The text K/V cache
+        # also needs it, as it keys on the text states each transformer's own forward, left
+        # eager, keeps per prompt.
+        return getattr(self.config, "post_attention_monokernel", False) or super()._prefer_blockwise_compile()
 
     def _compiles_vae_decoder(self) -> bool:
         """Compile the Wan VAE decoder alongside the transformers, also as DistVAE shards it."""
@@ -239,6 +260,8 @@ class xFuserWan21I2VModel(xFuserWanModel):
         supports_step_caching=True,
         supports_attention_a2a=True,
         supports_attention_a2a_output=True,
+        pre_attention_monokernel=True,
+        post_attention_monokernel=True,
     )
     default_input_values = DefaultInputValues(
         height=720,
@@ -378,6 +401,19 @@ def _wan_i2v_spd_hooks(pipe, arguments, request, current_grid):
     return channel_condition_hooks(pipe, request, current_grid, "hidden_states", pipe.vae_scale_factor_temporal)
 
 
+def _wan_i2v_spd_transition(pipe) -> int:
+    """The last step of the high-noise expert, so that it has seen the full grid before the low-noise one starts."""
+    ratio = pipe.config.boundary_ratio
+    if ratio is None or pipe.transformer_2 is None:
+        raise ValueError("Wan2.2 I2V SPD requires both experts and a checkpoint boundary ratio")
+    boundary = ratio * pipe.scheduler.config.num_train_timesteps
+    timesteps = pipe.scheduler.timesteps.tolist()
+    first_low = next((i for i, value in enumerate(timesteps) if value < boundary), len(timesteps))
+    if not 2 <= first_low < len(timesteps):
+        raise ValueError("Wan2.2 I2V SPD needs at least two high-noise steps and one low-noise step")
+    return first_low - 1
+
+
 @register_model("Wan-AI/Wan2.2-I2V-A14B-Diffusers")
 @register_model("Wan2.2-I2V")
 class xFuserWan22I2VModel(xFuserWan21I2VModel):
@@ -393,23 +429,7 @@ class xFuserWan22I2VModel(xFuserWan21I2VModel):
     # Fn_compute_blocks=1; base_model routes it through the cache-dit (dbcache) engine.
     capabilities = replace(xFuserWan21I2VModel.capabilities, use_fp8_comms=True, supports_spd=True)
     spd_integration = dict(solver="flow_unipc", full_grid=_wan_i2v_spd_grid, hooks=_wan_i2v_spd_hooks)
-
-    @staticmethod
-    def spd_transition_step(pipe) -> int:
-        ratio = pipe.config.boundary_ratio
-        if ratio is None or pipe.transformer_2 is None:
-            raise ValueError("Wan2.2 I2V SPD requires both experts and a checkpoint boundary ratio")
-        boundary = ratio * pipe.scheduler.config.num_train_timesteps
-        timesteps = pipe.scheduler.timesteps.tolist()
-        first_low = next((i for i, value in enumerate(timesteps) if value < boundary), len(timesteps))
-        if not 2 <= first_low < len(timesteps):
-            raise ValueError("Wan2.2 I2V SPD needs at least two high-noise steps and one low-noise step")
-        return first_low - 1
-
-    def _validate_config(self, config: xFuserArgs) -> None:
-        super()._validate_config(config)
-        if config.use_spd and len(config.spd_scales) > 2:
-            raise ValueError("Wan2.2 I2V SPD supports one reduced stage followed by full size")
+    spd_planner = ScheduledPlanner(_wan_i2v_spd_transition)
 
     def _customize_settings(self, config: xFuserArgs) -> None:
         super()._customize_settings(config)
@@ -933,9 +953,6 @@ class xFuserWan22T2VModel(xFuserWan21T2VModel):
         transformer_2 = self.loader.load_transformer(
             xFuserWanTransformer3DWrapper, subfolder="transformer_2", init_kwargs=attn_kwargs
         )
-        if getattr(self.config, "post_attention_monokernel", False):
-            for expert in (transformer, transformer_2):
-                expert.use_post_attention_monokernel(text_kv_cache=self.config.text_kv_cache)
         te_kwargs, te_quant = self.loader.plan_text_encoders()
         pipe = WanPipeline.from_pretrained(
             pretrained_model_name_or_path=self.settings.model_name,
@@ -946,17 +963,6 @@ class xFuserWan22T2VModel(xFuserWan21T2VModel):
             **te_kwargs,
         )
         return pipe
-
-    def _post_load_and_state_initialization(self, input_args: dict) -> None:
-        super()._post_load_and_state_initialization(input_args)
-        if self.config.pre_attention_monokernel:
-            from xfuser.model_executor.models.transformers.transformer_wan import require_monokernel_qkv
-
-            for name in self.settings.transformer_attr_names:
-                require_monokernel_qkv(getattr(self.pipe, name), name)
-        if getattr(self.config, "post_attention_monokernel", False):
-            for name in self.settings.transformer_attr_names:
-                getattr(self.pipe, name).keep_fp32_norm_weights()
 
     def _run_pipe(self, input_args: dict) -> DiffusionOutput:
         try:
@@ -972,13 +978,6 @@ class xFuserWan22T2VModel(xFuserWan21T2VModel):
 
     def _get_compile_warmup_steps(self, input_args: dict) -> Optional[int]:
         return _steps_reaching_low_noise_expert(self.pipe, input_args["num_inference_steps"])
-
-    def _prefer_blockwise_compile(self) -> bool:
-        # The post-attention stack compiles block by block: torch 2.14's Inductor makes the whole
-        # transformer about 0.8 s per video slower with aiter_fp8 attention. The text K/V cache
-        # also needs it, as it keys on the text states each transformer's own forward, left
-        # eager, keeps per prompt.
-        return getattr(self.config, "post_attention_monokernel", False) or super()._prefer_blockwise_compile()
 
 
 @register_model("Wan-AI/Wan2.2-TI2V-5B-Diffusers")

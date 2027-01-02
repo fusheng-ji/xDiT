@@ -56,7 +56,7 @@ import torch.distributed as dist
 
 from xfuser.config.ulysses_a2a import UlyssesA2AConfig
 from xfuser.core.attention import registry as attention_registry
-from xfuser.core.attention.spec import AttentionBackendType
+from xfuser.core.attention.spec import ATTENTION_WINDOW_KEY, AttentionBackendType, AttentionWindow
 from xfuser.core.distributed import (
     get_ring_parallel_world_size,
     get_runtime_state,
@@ -80,7 +80,7 @@ from xfuser.logger import init_logger, warn_once
 logger = init_logger(__name__)
 
 # Keys of attention_kwargs that dense backends read and the ops do not carry to them
-# (they carry valid_kv_len and the varlen key packing): a call that sets one stays on
+# (they carry valid_kv_len, the varlen key packing and the attention window): a call that sets one stays on
 # the default all-to-all. Every other key configures sparse backends, which never take this path.
 _UNFORWARDED_KWARGS = (
     "attn_mask",
@@ -120,7 +120,7 @@ def _head_groups(*heads: int) -> int:
 
 def selected() -> bool:
     """Whether Ulysses calls take this path (SDMA, or its layout over the default all-to-all)."""
-    return _config().mode != "default"
+    return _config().mode in ("sdma", "packed")
 
 
 def uses_sdma() -> bool:
@@ -405,6 +405,7 @@ def finish(
     runs on `x` after it sends its last output and before it waits for the peers' outputs; it then
     returns (its output, module(x))."""
     kwargs = attention_kwargs or {}
+    window = kwargs.get(ATTENTION_WINDOW_KEY)
     module, x = project if project is not None else (None, None)
     out, *projected = _call_ops()[2](
         token,
@@ -420,6 +421,8 @@ def finish(
         bool(is_causal),
         kwargs.get("valid_kv_len"),
         kwargs.get("max_seqlen_k"),
+        window.half if window is not None else None,
+        window.text if window is not None else 0,
         int(kv_head_repeat),
         group.group_name,
         list(scales or ()),
@@ -595,7 +598,8 @@ _AT: Dict[int, int] = {}
 
 
 def _order(owner: torch.nn.Module, anchor: str, project=torch.nn.Module.__call__) -> None:
-    """Register `project(owner, x)` for the op, found by `owner`'s tensor named `anchor`."""
+    """Register `project(owner, x)` for the op, found by `owner`'s tensor named `anchor`; `project(owner, x, x_scale)`
+    for an `x` already quantized (`after`)."""
     _ORDERED.append((weakref.ref(owner), anchor, project))
 
 
@@ -613,13 +617,15 @@ def _anchor(module: torch.nn.Module) -> torch.Tensor:
     return getattr(module, module._xfuser_sdma_after)
 
 
-def after(token, module: torch.nn.Module, x):
-    """`module(x)` after the send that returned `token` (a module `prepare` registered)."""
-    return torch.ops.xfuser.sdma_ulysses_after(token, x, _anchor(module), module.out_features)
+def after(token, module: torch.nn.Module, x, x_scale=None):
+    """`module(x)` after the send that returned `token` (a module `prepare` registered). With `x_scale`, `x` is the
+    FP8 codes [..., K] of a bf16 input and `x_scale` its [rows, 1] row scales, which `module`, a per-token FP8
+    linear, takes as they are."""
+    return torch.ops.xfuser.sdma_ulysses_after(token, x, _anchor(module), module.out_features, x_scale)
 
 
-def _project(x: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
-    """The registered projection that `anchor` finds, run on `x`."""
+def _project(x: torch.Tensor, anchor: torch.Tensor, x_scale: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """The registered projection that `anchor` finds, run on `x` (on its codes and row scales with `x_scale`)."""
     # Addresses as of this call: a loader or a move may have replaced the tensor since `prepare`.
     # A call reads the one entry `_AT` maps the address to, not every entry. The map is rebuilt
     # when the address is not in it, or its entry's owner is gone or its tensor has moved.
@@ -637,18 +643,29 @@ def _project(x: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
             owner = ref()
             tensor = getattr(owner, name, None)
             if tensor is not None and tensor.data_ptr() == address:
-                return project(owner, x)
+                return project(owner, x) if x_scale is None else project(owner, x, x_scale)
     raise LookupError("no SDMA projection is registered for this tensor")
 
 
 @torch.library.custom_op("xfuser::sdma_ulysses_after", mutates_args=())
-def _sdma_ulysses_after(token: torch.Tensor, x: torch.Tensor, anchor: torch.Tensor, out_features: int) -> torch.Tensor:
-    return _project(x, anchor)
+def _sdma_ulysses_after(
+    token: torch.Tensor,
+    x: torch.Tensor,
+    anchor: torch.Tensor,
+    out_features: int,
+    x_scale: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    return _project(x, anchor, x_scale)
 
 
 @_sdma_ulysses_after.register_fake
-def _(token, x, anchor, out_features):
-    return x.new_empty(*x.shape[:-1], out_features)
+def _(token, x, anchor, out_features, x_scale=None):
+    return x.new_empty((*x.shape[:-1], out_features), dtype=_projected_dtype(x, x_scale))
+
+
+def _projected_dtype(x: torch.Tensor, x_scale: Optional[torch.Tensor]) -> torch.dtype:
+    """The dtype of a projection of `x`: its own, or the bf16 its FP8 codes stand for."""
+    return x.dtype if x_scale is None else torch.bfloat16
 
 
 def _finish_fake(
@@ -665,6 +682,8 @@ def _finish_fake(
     is_causal,
     valid_kv_len,
     max_seqlen_k,
+    window_half,
+    window_text,
     kv_head_repeat,
     group_name,
     wire_scales,
@@ -695,6 +714,8 @@ def _sdma_ulysses_finish(
     is_causal: bool,
     valid_kv_len: Optional[int],
     max_seqlen_k: Optional[int],
+    window_half: Optional[torch.Tensor],
+    window_text: int,
     kv_head_repeat: int,
     group_name: str,
     wire_scales: List[torch.Tensor],
@@ -714,6 +735,7 @@ def _sdma_ulysses_finish(
             "indices_k": indices_k,
             "cu_seqlens_k": cu_seqlens_k,
             "max_seqlen_k": max_seqlen_k,
+            ATTENTION_WINDOW_KEY: None if window_half is None else AttentionWindow(window_half, window_text),
         },
         # Custom ops take no list of strings: the names travel comma-joined.
         extra_names.split(",") if extra_names else [],
@@ -1039,18 +1061,19 @@ def _prepare_grouped_qkv(attn: torch.nn.Module, world: int) -> bool:
     attn._xfuser_sdma_qkv_transposed = transposed
     attn._xfuser_sdma_qkv_format = "mxfp6" if mxfp6 is not None else "fp8" if fp8 is not None else None
     for g in range(len(sizes)):
-        _order(attn, f"{_GROUPED}_w{g}", lambda attn, x, g=g: _group_projection(attn, x, g))
+        _order(attn, f"{_GROUPED}_w{g}", lambda attn, x, x_scale=None, g=g: _group_projection(attn, x, g, x_scale))
     return True
 
 
-def _group_projection(attn, x, g):
-    """Head group `g`'s Q/K/V projection of `x`, from the rows `_prepare_grouped_qkv` copied."""
+def _group_projection(attn, x, g, x_scale=None):
+    """Head group `g`'s Q/K/V projection of `x`, from the rows `_prepare_grouped_qkv` copied; with `x_scale`, of the
+    FP8 codes `x` and their row scales (per-token FP8 only)."""
     weight, bias = getattr(attn, f"{_GROUPED}_w{g}"), getattr(attn, f"{_GROUPED}_b{g}")
     if attn._xfuser_sdma_qkv_format is None:
         return torch.nn.functional.linear(x, weight.t() if attn._xfuser_sdma_qkv_transposed else weight, bias)
     scale = getattr(attn, f"{_GROUPED}_s{g}")
     if attn._xfuser_sdma_qkv_format == "fp8":
-        return fp8_per_token_linear(x, weight, scale, bias)
+        return fp8_per_token_linear(x, weight, scale, bias, x_scale)
     world, sizes, head_dim = attn._xfuser_sdma_qkv_layout
     out_features = 3 * world * sizes[g][0] * head_dim
     qkv = torch.ops.xfuser.mxfp6_gemm(x.reshape(-1, x.shape[-1]), weight, scale, out_features, x.shape[-1])
@@ -1069,6 +1092,7 @@ def grouped_qkv_attention(
     pack=None,
     quant_pack=None,
     beside=None,
+    x_scale=None,
 ):
     """Ulysses attention with Q/K/V projected one head group at a time; returns USP's [b, H, s, d],
     or None when the call cannot take this path (the processor then runs its usual one).
@@ -1084,6 +1108,9 @@ def grouped_qkv_attention(
     the FP8 quantization and the packing of a group, for a backend whose Q/K rotation is
     hadamard.rotate_qk (`scales`: Q's, K's and V's; `dtype`: the FP8 one); a group it returns None
     for is quantized after `norm_rope`.
+
+    With `x_scale`, `hidden_states` is the FP8 codes [b, s, K] of the bf16 input and `x_scale` its [b * s, 1] row
+    scales, computed once: per-token FP8 Q/K/V then take them for every group instead of quantizing the input again.
     """
     if not overlap_qkv():
         return None
@@ -1111,11 +1138,11 @@ def grouped_qkv_attention(
 
     def produce(token, g):
         if token is None:
-            qkv = _group_projection(attn, hidden_states, g)
+            qkv = _group_projection(attn, hidden_states, g, x_scale)
         else:
             anchor = getattr(attn, f"{_GROUPED}_w{g}")
             out_features = 3 * world * sizes[g][0] * head_dim
-            qkv = torch.ops.xfuser.sdma_ulysses_after(token, hidden_states, anchor, out_features)
+            qkv = torch.ops.xfuser.sdma_ulysses_after(token, hidden_states, anchor, out_features, x_scale)
         if scales is None:
             group_packed = None if pack is None else pack(qkv, world, head_dim)
         else:
@@ -1136,5 +1163,5 @@ def grouped_qkv_attention(
         group=group,
         beside=beside,
         scales=scales,
-        dtype=hidden_states.dtype,
+        dtype=_projected_dtype(hidden_states, x_scale),
     )

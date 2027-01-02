@@ -887,6 +887,54 @@ def test_usp_on_sdma_carries_fp8_communication(accelerator_ranks, kernel_issue):
     accelerator_ranks(_usp_fp8_worker, world_size=4, timeout=600, args=(kernel_issue,))
 
 
+def _window_worker(rank, world_size, init_method, backend):
+    import torch
+    import torch.distributed as dist
+
+    from xfuser.core.attention.spec import ATTENTION_WINDOW_KEY, AttentionWindow
+    from xfuser.core.distributed import get_runtime_state
+    from xfuser.model_executor.layers import usp_sdma
+
+    with _ranks(rank, world_size, init_method) as device:
+        get_runtime_state().set_attention_backend(backend)
+        generator = torch.Generator(device=device).manual_seed(rank)
+        q, k, v = (_bhsd(generator, device, 1, 1536, 2 * world_size, head_dim=128) for _ in range(3))
+        cases = {
+            "plain": {},
+            "trailing pad": {"valid_kv_len": world_size * 1536 - 7},
+        }
+        for name, extra in cases.items():
+            dense = _usp(q, k, v, "default", 1, **({"attention_kwargs": dict(extra)} if extra else {}))
+            for half in (256, 1024):
+                kwargs = {"attention_kwargs": {**extra, ATTENTION_WINDOW_KEY: AttentionWindow(torch.tensor(half), 80)}}
+                default = _usp(q, k, v, "default", 1, **kwargs)
+                packed = _usp(q, k, v, "packed", 2, **kwargs)
+                actual = _usp(q, k, v, "sdma", 2, **kwargs)
+                actual_g1 = _usp(q, k, v, "sdma", 1, **kwargs)
+                assert not usp_sdma._warned, f"{name}: the call left the path: {usp_sdma._warned}"
+                torch.testing.assert_close(actual, packed, rtol=0, atol=0)
+                torch.testing.assert_close(actual_g1, default, rtol=0, atol=0)
+                if backend == "AITER_BF16":
+                    torch.testing.assert_close(actual, default, rtol=0, atol=0)
+                else:
+                    # Raw FP8 quantizes per head group; 2 groups vs 1 differs only by FP8 scale rounding.
+                    assert (actual.float() - default.float()).norm() < 0.12 * default.float().norm()
+                assert (actual.float() - dense.float()).norm() > 0.1 * dense.float().norm()
+        dist.barrier()
+
+
+@pytest.mark.parametrize("backend", ["AITER_BF16", "AITER_FP8"])
+def test_usp_on_sdma_carries_an_attention_window(accelerator_ranks, backend):
+    from xfuser.core.attention import registry
+    from xfuser.core.attention.spec import AttentionBackendType
+
+    spec = registry.get(AttentionBackendType[backend])
+    reason = spec.unavailable() or spec.windowed.unmet()
+    if reason:
+        pytest.skip(reason)
+    accelerator_ranks(_window_worker, world_size=4, timeout=600, args=(backend,))
+
+
 def _flydsl_installed():
     import importlib.util
 
@@ -997,10 +1045,17 @@ def _grouped_qkv_worker(rank, world_size, init_method, kernel_issue, fused, quan
         q, k, v = make(attn, rotary)[0](q, k, v)
         return USP(*(t.transpose(1, 2) for t in (q, k, v)))
 
-    def grouped(attn, x, rotary):
+    def grouped(attn, x, rotary, x_scale=None):
         norm_rope, pack = make(attn, rotary)
         return usp_sdma.grouped_qkv_attention(
-            attn, x, norm_rope, backend=None, attention_kwargs={}, group=get_ulysses_parallel_group(), pack=pack
+            attn,
+            x,
+            norm_rope,
+            backend=None,
+            attention_kwargs={},
+            group=get_ulysses_parallel_group(),
+            pack=pack,
+            x_scale=x_scale,
         )
 
     # The FlyDSL pack serves inference only; the grad mode is restored for the pool rank's next test.
@@ -1015,7 +1070,7 @@ def _grouped_qkv_worker(rank, world_size, init_method, kernel_issue, fused, quan
         if fused:
             attn.keep_norms_in_fp32()
         if quantized is not None:
-            from xfuser.model_executor.layers.fp8_per_token_linear import xFuserFP8PerTokenLinear
+            from xfuser.model_executor.layers.fp8_per_token_linear import _quantize_rows, xFuserFP8PerTokenLinear
             from xfuser.model_executor.layers.mxfp6_linear import xFuserMXFP6Linear
 
             linear_type = {"mxfp6": xFuserMXFP6Linear, "fp8": xFuserFP8PerTokenLinear}[quantized]
@@ -1060,6 +1115,10 @@ def _grouped_qkv_worker(rank, world_size, init_method, kernel_issue, fused, quan
                                 f"{groups} groups, transposed {transposed}, compiled {compiled}, call {call}: {m}"
                             ),
                         )
+                        if quantized == "fp8":
+                            # The input quantized once, for every group's GEMM: the same bits.
+                            codes, scales = _quantize_rows()(x[0], quant_dtype=torch.float8_e4m3fn)
+                            assert torch.equal(fn(attn, codes[None], rotary, scales), actual)
         dist.barrier()
 
 
